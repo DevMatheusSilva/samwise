@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+# --------------------------------------------------
+# Constants
+# --------------------------------------------------
+
+SAMWISE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+BIN_DIR="$SAMWISE_ROOT/bin"
+CONFIG_DIR="$SAMWISE_ROOT/config"
+PROFILES_DIR="$SAMWISE_ROOT/profiles"
+WORKSPACE_DIR="$SAMWISE_ROOT/workspace"
+HARNESS_DIR="$SAMWISE_ROOT/harness"
+
+PROJECTS_FILE="$CONFIG_DIR/projects.conf"
+
+DEFAULT_IMAGE="samwise:latest"
+
+PROFILE=""
+PROJECT=""
+IMAGE="$DEFAULT_IMAGE"
+
+declare -A PROJECTS=()
+
+# --------------------------------------------------
+# General functions
+# --------------------------------------------------
+
+log() {
+    printf '[samwise] %s\n' "$1"
+}
+
+error() {
+    printf '[samwise] ERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+Samwise - Claude Code Runtime
+
+Usage:
+  claude-harness project <command> [arguments]
+  claude-harness --profile <name> [options] [-- command]
+
+Project commands:
+  project create <name>          Create a new project
+  project add <name> <path>      Register an existing project
+  project list                  List registered projects
+  project remove <name>          Remove a project registration
+
+Runtime options:
+  --profile <name>               Execution profile (required)
+  --project <name>               Project to open
+  --image <name>                 Docker image to use
+  -h, --help                     Show this help
+
+Examples:
+  claude-harness project create api
+  claude-harness project add api ~/code/api
+  claude-harness project list
+  claude-harness project remove api
+
+  claude-harness --profile personal
+  claude-harness --profile work --project api
+EOF
+}
+
+validate_name() {
+    [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]]
+}
+
+expand_path() {
+    local path="$1"
+
+    case "$path" in
+        "~")
+            path="$HOME"
+            ;;
+        "~/"*)
+            path="$HOME/${path#~/}"
+            ;;
+    esac
+
+    printf '%s\n' "$path"
+}
+
+# --------------------------------------------------
+# Project configuration
+# --------------------------------------------------
+
+load_projects() {
+    PROJECTS=()
+
+    [[ -f "$PROJECTS_FILE" ]] || return 0
+
+    local name
+    local path
+
+    while IFS='=' read -r name path || [[ -n "$name" ]]; do
+
+        # Ignore empty lines and comments
+        [[ -z "$name" ]] && continue
+        [[ "$name" == \#* ]] && continue
+
+        # Remove surrounding whitespace
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+
+        path="${path#"${path%%[![:space:]]*}"}"
+        path="${path%"${path##*[![:space:]]}"}"
+
+        validate_name "$name" \
+            || error "Invalid project name in projects.conf: $name"
+
+        [[ -n "$path" ]] \
+            || error "Missing path for project '$name'."
+
+        [[ -z "${PROJECTS[$name]+x}" ]] \
+            || error "Duplicate project registration: $name"
+
+        PROJECTS["$name"]="$path"
+
+    done < "$PROJECTS_FILE"
+}
+
+save_projects() {
+    local temp_file
+
+    temp_file="$(mktemp "$CONFIG_DIR/projects.XXXXXX")"
+
+    {
+        printf '# name=/absolute/path/to/project\n\n'
+
+        local name
+
+        for name in "${!PROJECTS[@]}"; do
+            printf '%s=%s\n' "$name" "${PROJECTS[$name]}"
+        done
+
+    } > "$temp_file"
+
+    mv "$temp_file" "$PROJECTS_FILE"
+}
+
+# --------------------------------------------------
+# Project management
+# --------------------------------------------------
+
+project_create() {
+    local name="$1"
+    local project_dir="$WORKSPACE_DIR/$name"
+
+    validate_name "$name" \
+        || error "Invalid project name: $name"
+
+    [[ -z "${PROJECTS[$name]+x}" ]] \
+        || error "Project '$name' is already registered."
+
+    [[ ! -e "$project_dir" && ! -L "$project_dir" ]] \
+        || error "Workspace entry '$name' already exists."
+
+    mkdir -p "$project_dir"
+
+    PROJECTS["$name"]="$project_dir"
+
+    save_projects
+
+    log "Project '$name' created."
+    log "Location: $project_dir"
+}
+
+project_add() {
+    local name="$1"
+    local input_path
+    local project_path
+    local workspace_entry
+
+    validate_name "$name" \
+        || error "Invalid project name: $name"
+
+    [[ -z "${PROJECTS[$name]+x}" ]] \
+        || error "Project '$name' is already registered."
+
+    input_path="$(expand_path "$2")"
+
+    [[ -d "$input_path" ]] \
+        || error "Directory does not exist: $input_path"
+
+    project_path="$(realpath -e "$input_path")"
+    workspace_entry="$WORKSPACE_DIR/$name"
+
+    [[ ! -e "$workspace_entry" && ! -L "$workspace_entry" ]] \
+        || error "Workspace entry '$name' already exists."
+
+    ln -s "$project_path" "$workspace_entry"
+
+    PROJECTS["$name"]="$project_path"
+
+    save_projects
+
+    log "Project '$name' registered."
+    log "Original directory: $project_path"
+    log "Workspace link: $workspace_entry"
+}
+
+project_list() {
+    if [[ ${#PROJECTS[@]} -eq 0 ]]; then
+        log "No projects registered."
+        return 0
+    fi
+
+    printf '\n%-20s %s\n' "PROJECT" "DIRECTORY"
+    printf '%-20s %s\n' "-------" "---------"
+
+    local name
+
+    for name in "${!PROJECTS[@]}"; do
+        printf '%-20s %s\n' "$name" "${PROJECTS[$name]}"
+    done
+
+    printf '\n'
+}
+
+project_remove() {
+    local name="$1"
+    local workspace_entry
+    local registered_path
+    local link_target
+
+    validate_name "$name" \
+        || error "Invalid project name: $name"
+
+    [[ -n "${PROJECTS[$name]+x}" ]] \
+        || error "Project '$name' is not registered."
+
+    workspace_entry="$WORKSPACE_DIR/$name"
+    registered_path="${PROJECTS[$name]}"
+
+    if [[ -L "$workspace_entry" ]]; then
+
+        link_target="$(realpath -e "$workspace_entry" 2>/dev/null || true)"
+
+        if [[ "$link_target" == "$registered_path" ]]; then
+            rm "$workspace_entry"
+        else
+            error "Workspace link '$name' does not match its registration. Remove it manually after inspection."
+        fi
+
+    elif [[ -e "$workspace_entry" && ! -d "$workspace_entry" ]]; then
+        error "Unexpected workspace entry: $workspace_entry"
+    fi
+
+    unset 'PROJECTS[$name]'
+
+    save_projects
+
+    log "Project '$name' removed from Samwise."
+    log "Original project files were preserved."
+}
+
+handle_project_command() {
+    local command="${1:-}"
+
+    shift || true
+
+    case "$command" in
+        create)
+            [[ $# -eq 1 ]] || error "Usage: project create <name>"
+            project_create "$1"
+            ;;
+
+        add)
+            [[ $# -eq 2 ]] || error "Usage: project add <name> <path>"
+            project_add "$1" "$2"
+            ;;
+
+        list)
+            [[ $# -eq 0 ]] || error "Usage: project list"
+            project_list
+            ;;
+
+        remove)
+            [[ $# -eq 1 ]] || error "Usage: project remove <name>"
+            project_remove "$1"
+            ;;
+
+        -h|--help)
+            usage
+            ;;
+
+        *)
+            error "Unknown project command: $command"
+            ;;
+    esac
+}
+
+# --------------------------------------------------
+# Runtime argument parsing
+# --------------------------------------------------
+
+parse_runtime_arguments() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --profile)
+                [[ $# -ge 2 ]] || error "Missing profile name."
+                PROFILE="$2"
+                shift 2
+                ;;
+
+            --profile=*)
+                PROFILE="${1#*=}"
+                shift
+                ;;
+
+            --project)
+                [[ $# -ge 2 ]] || error "Missing project name."
+                PROJECT="$2"
+                shift 2
+                ;;
+
+            --project=*)
+                PROJECT="${1#*=}"
+                shift
+                ;;
+
+            --image)
+                [[ $# -ge 2 ]] || error "Missing image name."
+                IMAGE="$2"
+                shift 2
+                ;;
+
+            --image=*)
+                IMAGE="${1#*=}"
+                shift
+                ;;
+
+            -h|--help)
+                usage
+                exit 0
+                ;;
+
+            --)
+                shift
+                break
+                ;;
+
+            *)
+                error "Unknown argument: $1"
+                ;;
+        esac
+    done
+
+    CONTAINER_COMMAND=("$@")
+}
+
+# --------------------------------------------------
+# Profile loading
+# --------------------------------------------------
+
+load_profile() {
+    [[ -n "$PROFILE" ]] \
+        || error "A profile must be specified."
+
+    validate_name "$PROFILE" \
+        || error "Invalid profile name."
+
+    local profile_file="$PROFILES_DIR/$PROFILE/profile.env"
+
+    [[ -f "$profile_file" ]] \
+        || error "Profile '$PROFILE' does not exist."
+
+    # Profile configuration is trusted shell code.
+    source "$profile_file"
+
+    CONTAINER_NAME="${CONTAINER_NAME:-samwise-$PROFILE}"
+    CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+}
+
+# --------------------------------------------------
+# Runtime preparation
+# --------------------------------------------------
+
+prepare_runtime() {
+    [[ -d "$WORKSPACE_DIR" ]] \
+        || error "Workspace directory not found."
+
+    [[ -d "$HARNESS_DIR" ]] \
+        || error "Harness directory not found."
+
+    [[ -d "$CLAUDE_CONFIG_DIR" ]] \
+        || mkdir -p "$CLAUDE_CONFIG_DIR"
+
+    docker image inspect "$IMAGE" >/dev/null 2>&1 \
+        || error "Docker image '$IMAGE' not found. Build it first."
+
+    if [[ -n "$PROJECT" ]]; then
+        validate_name "$PROJECT" \
+            || error "Invalid project name."
+
+        [[ -n "${PROJECTS[$PROJECT]+x}" ]] \
+            || error "Project '$PROJECT' is not registered."
+
+        [[ -d "${PROJECTS[$PROJECT]}" ]] \
+            || error "Project directory no longer exists: ${PROJECTS[$PROJECT]}"
+
+        CONTAINER_WORKDIR="/workspace/$PROJECT"
+    else
+        CONTAINER_WORKDIR="/workspace"
+    fi
+}
+
+# --------------------------------------------------
+# Container execution
+# --------------------------------------------------
+
+run_container() {
+    log "Starting profile: $PROFILE"
+    log "Image: $IMAGE"
+    log "Workspace: ${PROJECT:-root}"
+
+    DOCKER_ARGS=(
+        run
+        -it
+        --rm
+        --init
+        --name "$CONTAINER_NAME"
+        --security-opt no-new-privileges
+        --cap-drop ALL
+        -v "$HARNESS_DIR:/opt/harness:ro"
+        -v "$CLAUDE_CONFIG_DIR:/home/claude/.claude"
+        -w "$CONTAINER_WORKDIR"
+    )
+
+    # Mount every registered project directly.
+    # This avoids relying on host symlinks inside Docker.
+    local name
+    local path
+
+    for name in "${!PROJECTS[@]}"; do
+        path="${PROJECTS[$name]}"
+
+        [[ -d "$path" ]] \
+            || error "Registered project '$name' does not exist: $path"
+
+        DOCKER_ARGS+=(
+            -v "$path:/workspace/$name"
+        )
+    done
+
+    if [[ ${#CONTAINER_COMMAND[@]} -eq 0 ]]; then
+        CONTAINER_COMMAND=(claude)
+    fi
+
+    docker "${DOCKER_ARGS[@]}" \
+        "$IMAGE" \
+        "${CONTAINER_COMMAND[@]}"
+}
+
+# --------------------------------------------------
+# Main
+# --------------------------------------------------
+
+mkdir -p "$CONFIG_DIR" "$WORKSPACE_DIR"
+
+touch "$PROJECTS_FILE"
+
+load_projects
+
+if [[ "${1:-}" == "project" ]]; then
+    shift
+    handle_project_command "$@"
+    exit 0
+fi
+
+CONTAINER_COMMAND=()
+
+parse_runtime_arguments "$@"
+
+load_profile
+prepare_runtime
+run_container

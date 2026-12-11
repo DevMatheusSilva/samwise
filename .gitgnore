@@ -1,0 +1,20 @@
+# Local configuration
+config/projects.conf
+config/profiles/*/profile.env
+
+# Claude credentials and local state
+.claude/
+.claude.json
+
+# Workspace contents
+workspace/*
+
+# Environment files
+.env
+.env.*
+
+# Temporary files
+*.log
+*.tmp
+*.swp
+.DS_Store
